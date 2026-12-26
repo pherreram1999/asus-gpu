@@ -1,0 +1,164 @@
+#!/usr/bin/env bash
+# asus-gpu: modos de GPU para ASUS Vivobook 16 V3607VU.
+#
+# El kernel 7.2 no expone "dgpu_disable" en este modelo: el firmware usa el
+# DEVID WMI 0x00090120 en lugar del habitual 0x00090020. Aqui se usa ese DEVID
+# mediante el debugfs de asus-nb-wmi (0 = dGPU encendida, 1 = apagada).
+# Referencia: https://patch.msgid.link/20260925144229.3693-4-denis.benato@linux.dev
+set -euo pipefail
+
+DBG=/sys/kernel/debug/asus-nb-wmi
+PCI=/sys/bus/pci
+BOARD=/sys/class/dmi/id/board_name
+DEVID=0x00090120
+
+uso() {
+    cat <<'FIN'
+Uso: asus-gpu <modo> [--reiniciar]
+
+  eco          Solo grafica integrada, NVIDIA apagada, perfil silencioso
+  hibrido      Integrada + NVIDIA bajo demanda, perfil equilibrado
+  rendimiento  Integrada + NVIDIA, perfil de maximo rendimiento
+  estado       Muestra el estado actual (no cambia nada)
+
+  --reiniciar  Reinicia el equipo al terminar
+FIN
+}
+
+error() { echo "Error: $*" >&2; exit 1; }
+
+# Imprime 0 (encendida) o 1 (apagada). Falla si el firmware no lo soporta.
+leer_dgpu() {
+    local salida valor
+    echo "$DEVID" > "$DBG/dev_id"
+    salida=$(cat "$DBG/dsts") || error "el firmware no respondio a la lectura de $DEVID"
+    valor=${salida##*= }
+    case $valor in
+        0x10000) echo 0 ;;
+        0x10001) echo 1 ;;
+        *) error "respuesta inesperada del firmware ($salida). No se cambio nada." ;;
+    esac
+}
+
+# OJO: leer el archivo "devs" es lo que ejecuta la escritura en el firmware.
+escribir_dgpu() {
+    local salida
+    echo "$DEVID" > "$DBG/dev_id"
+    echo "$1" > "$DBG/ctrl_param"
+    salida=$(cat "$DBG/devs") || error "el firmware rechazo el cambio"
+    echo 0 > "$DBG/dev_id"
+    echo "Firmware: $salida"
+}
+
+# Direcciones PCI de la GPU NVIDIA (clase 03xx)
+buscar_nvidia() {
+    local d
+    for d in "$PCI"/devices/*; do
+        [[ -r $d/vendor && $(<"$d/vendor") == 0x10de && $(<"$d/class") == 0x03* ]] || continue
+        basename "$d"
+    done
+}
+
+driver_de() {
+    if [[ -e $PCI/devices/$1/driver ]]; then
+        basename "$(readlink -f "$PCI/devices/$1/driver")"
+    else
+        echo ninguno
+    fi
+}
+
+estado() {
+    local gpu st
+    st=$(leer_dgpu)
+    if [[ $st == 1 ]]; then
+        echo "NVIDIA en firmware: APAGADA (eco)"
+    else
+        echo "NVIDIA en firmware: ENCENDIDA"
+    fi
+    gpu=$(buscar_nvidia | head -n1)
+    if [[ -n $gpu ]]; then
+        echo "NVIDIA en PCI:      $gpu (driver: $(driver_de "$gpu"))"
+    else
+        echo "NVIDIA en PCI:      no visible"
+    fi
+    asusctl profile get || true
+}
+
+# perfiles <actual> <con corriente> <con bateria>
+perfiles() {
+    asusctl profile set -a "$2" &&
+    asusctl profile set -b "$3" &&
+    asusctl profile set "$1" ||
+        echo "Aviso: no se pudo cambiar el perfil de energia." >&2
+}
+
+encender() {
+    local st
+    st=$(leer_dgpu)   # asignacion aparte: asi un error detiene el script
+    if [[ $st == 0 ]]; then
+        echo "La NVIDIA ya estaba encendida en el firmware."
+    else
+        escribir_dgpu 0
+        st=$(leer_dgpu)
+        [[ $st == 0 ]] || error "el firmware no guardo el cambio"
+    fi
+    if [[ -z $(buscar_nvidia) ]]; then
+        sleep 2
+        echo 1 > "$PCI/rescan"
+        sleep 2
+    fi
+}
+
+apagar() {
+    local gpu drv resp st
+    st=$(leer_dgpu)
+    if [[ $st == 1 ]]; then
+        echo "La NVIDIA ya estaba apagada en el firmware."
+        return
+    fi
+    gpu=$(buscar_nvidia | head -n1)
+    if [[ -n $gpu ]]; then
+        drv=$(driver_de "$gpu")
+        if [[ $drv != ninguno ]]; then
+            echo "La NVIDIA esta en uso por el driver '$drv'. Apagarla ahora puede"
+            echo "congelar la sesion. Guarda tu trabajo antes de seguir."
+            read -r -p "Continuar? [s/N] " resp || true
+            [[ ${resp:-} == [sS]* ]] || error "cancelado, no se cambio nada"
+            sync
+        fi
+    fi
+    escribir_dgpu 1
+    st=$(leer_dgpu)
+    [[ $st == 1 ]] || error "el firmware no guardo el cambio"
+}
+
+modo=${1:-}
+reiniciar=${2:-}
+case $modo in
+    eco|hibrido|rendimiento|estado) ;;
+    ""|-h|--help) uso; exit 0 ;;
+    *) uso >&2; exit 2 ;;
+esac
+[[ $# -le 2 && ( -z $reiniciar || $reiniciar == --reiniciar ) ]] || { uso >&2; exit 2; }
+
+[[ $EUID -eq 0 ]] || exec sudo -- "$(readlink -f "$0")" "$@"
+
+[[ $(<"$BOARD") == V3607VU ]] || error "este script es solo para el V3607VU"
+[[ -d $DBG ]] || error "no existe $DBG (modulo asus_nb_wmi cargado?)"
+
+case $modo in
+    estado)      estado; exit 0 ;;
+    eco)         apagar;   perfiles Quiet Quiet Quiet ;;
+    hibrido)     encender; perfiles Balanced Balanced Balanced ;;
+    rendimiento) encender; perfiles Performance Performance Performance ;;
+esac
+
+echo
+echo "Modo '$modo' aplicado."
+estado
+if [[ $reiniciar == --reiniciar ]]; then
+    systemctl reboot
+else
+    echo
+    echo "Reinicia para que el cambio de GPU quede completo."
+fi
